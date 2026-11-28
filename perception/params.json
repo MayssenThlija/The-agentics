@@ -1,0 +1,19 @@
+{
+  "orange_h_lo": 3,
+  "orange_h_hi": 22,
+  "orange_s_min": 120,
+  "black_v_max": 70,
+  "dark_diff_min": 50,
+  "min_height_mm": 8,
+  "max_height_mm": 250,
+  "min_area_px": 300,
+  "change_min": 30,
+  "min_thickness_px": 12,
+  "box_min_area_px": 1200,
+  "gland_change_pct": 30,
+  "color_s_min": 70,
+  "min_color_area_px": 100,
+  "gland_h_min": 15,
+  "gland_h_max": 80,
+  "glare_above_median": 30
+}
