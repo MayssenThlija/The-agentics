@@ -54,6 +54,9 @@ LIB = Path(os.environ.get("LIBRARY", "/data/scripted/library.pkl"))
 CAMS = ("front", "wrist")
 OUTCOMES = LIB.parent / "outcomes.json"   # every attempt: demo, box pixel, ok -> failed demos are not repeated
 NEAR_PX = 60
+CONTINUOUS = os.environ.get("CONTINUOUS", "0") == "1"   # 1: after a success look for the next box
+MOVED_PX = 30          # box seen this far from its planned spot during the approach -> re-plan
+STILL_S = 0.6          # box must lie still this long before an attempt starts
 MAX_DEMO_PX = float(os.environ.get("MAX_DEMO_PX", 120))   # box farther than this from every demo: refuse
 
 
@@ -94,7 +97,7 @@ class ScriptedRunner:
             self.phase, self.plan, self.hold, self.task = "look", None, None, None
             self.seen, self.tried, self.attempt = [], set(), 0
             self.pick_px, self.demo, self.demo_id, self.pan_fix, self.t0 = None, None, None, 0.0, 0.0
-            self.t_check, self.checked, self.t_look = 0, True, 0.0
+            self.t_check, self.checked, self.t_look, self.t_lock, self.moved = 0, True, 0.0, 0, 0
             self.msg = "waiting for /start" if full else "paused"
 
     def _event(self, text):
@@ -120,7 +123,7 @@ class ScriptedRunner:
         near = [o for o in self.outcomes if o["demo"] == demo_id and np.hypot(o["px"][0] - px[0], o["px"][1] - px[1]) < NEAR_PX]
         return sum(not o["ok"] for o in near), sum(o["ok"] for o in near)
 
-    def _make_plan(self, det, task, q):
+    def _make_plan(self, det, task, q, replan=False):
         colour, kind = vision.colour_of(task), vision.kind_of(task)
         eps = self.lib["episodes"]
         cands = ([d for d in eps if d["colour"] == colour and d["kind"] == kind]
@@ -133,7 +136,8 @@ class ScriptedRunner:
             return float(np.hypot(*(np.array(e["px"]) - px))) + 150 * fails - 25 * wins
 
         d = min(fresh, key=cost)
-        self.tried.add(id(d))
+        if not replan:
+            self.tried.add(id(d))
         a0 = d["actions"]
         a = a0.copy()
         moving = np.where(np.abs(a - a[0]).max(1) > 1.5)[0]
@@ -161,14 +165,17 @@ class ScriptedRunner:
         plan = np.clip(np.vstack([lead, a, np.repeat(a[-1:], 10, 0)]), self.lo, self.hi).astype(np.float32)
         self.plan, self.t0, self.pick_px, self.pan_fix = plan, time.monotonic(), det["center_px"], fix
         self.t_check, self.checked = min(len(plan) - 1, n_in + int((t_chk - t_start) / SPEED)), False
+        # follow the box until shortly before the gripper reaches it (later the arm hides / nudges it)
+        self.t_lock, self.moved = n_in + max(0, int((tc - 25 - t_start) / SPEED)), 0
         fails, wins = self._record(demo_name(d), px)
         self.demo_id = demo_name(d)
         self.demo = (f"{self.demo_id} (box was {np.hypot(*(np.array(d['px']) - px)):.0f}px away"
                      + (f", failed here {fails}x" if fails else "") + (f", worked here {wins}x" if wins else "") + ")")
-        self.attempt += 1
+        if not replan:
+            self.attempt += 1
         self.phase = "act"
         self.verdict, self.verdict_text = "UNCERTAIN", f"attempt {self.attempt}/{MAX_ATTEMPTS} running"
-        self._event(f"ACT attempt {self.attempt}/{MAX_ATTEMPTS}: {colour} box at {det['center_px']}, "
+        self._event(("RE-PLAN" if replan else "ACT") + f" attempt {self.attempt}/{MAX_ATTEMPTS}: {colour} box at {det['center_px']}, "
                     f"demo {self.demo}, pan fix {fix:+.1f} deg, {len(plan) / FPS:.1f}s")
 
     def _glide_home(self, pose, now):
@@ -219,6 +226,16 @@ class ScriptedRunner:
         colour, kind = vision.colour_of(task), vision.kind_of(task)
         if self.phase in ("act", "return"):
             s = int(round((now - self.t0) * FPS)) + 1
+            if self.phase == "act" and s < self.t_lock:
+                det = self._find_on_table(colour, kind, rgb)
+                if det is not None and np.hypot(*(np.array(det["center_px"]) - self.pick_px)) > MOVED_PX:
+                    self.moved += 1
+                    if self.moved >= 2:     # seen elsewhere twice in a row: it really moved
+                        self._event(f"box moved {self.pick_px} -> {det['center_px']} during the approach - re-planning")
+                        self._make_plan(det, task, self.plan[min(s, len(self.plan) - 1)], replan=True)
+                        return self._step(q, rgb, task, now)
+                else:
+                    self.moved = 0
             if not self.checked and s >= self.t_check:
                 self.checked = True
                 det = self.scene.find(colour, rgb)
@@ -248,9 +265,16 @@ class ScriptedRunner:
             self.successes += 1
             where = {"carton": "in the carton", "zone": "in the zone"}.get(kind, "picked up")
             self.verdict, self.verdict_text = "SUCCESS", f"{colour} box {where} (attempt {self.attempt})"
-            self._event(f"VERIFY: SUCCESS, {colour} box {where} - put the next box down")
-            self.phase, self.tried, self.attempt, self.seen = "look", set(), 0, []
-            self.t_look = now + 2.0
+            if CONTINUOUS:
+                self._event(f"VERIFY: SUCCESS, {colour} box {where} - put the next box down")
+                self.phase, self.tried, self.attempt, self.seen = "look", set(), 0, []
+                self.t_look = now + 2.0
+            else:
+                self._event(f"VERIFY: SUCCESS, {colour} box {where} - finished. /reset for the next box")
+                self.phase = "finished"
+            return self._hold()
+        if self.phase == "finished":   # job done: stay at rest until /reset or a new /subtask
+            self.msg = "finished: box delivered. /reset (or /subtask) for the next box"
             return self._hold()
         if self.phase == "done":   # wait at rest until the box is moved (then try fresh) or /reset
             det = self._find_on_table(colour, kind, rgb)
@@ -275,11 +299,12 @@ class ScriptedRunner:
             self.msg = (f"{colour} box at {det['center_px']} is {near:.0f}px from every demo - "
                         f"move it closer to where it was in the recordings")
             return self._hold()
-        self.seen = (self.seen + [det["center_px"]])[-2:]
-        if len(self.seen) == 2 and np.hypot(*np.subtract(*self.seen)) < 15:
+        self.seen = [p for p in self.seen if np.hypot(p[0] - det["center_px"][0], p[1] - det["center_px"][1]) < 12]
+        self.seen.append((*det["center_px"], now))
+        if now - self.seen[0][2] >= STILL_S:     # lay still at this spot long enough (hand gone)
             self._make_plan(det, task, self.hold)
             return self._step(q, rgb, task, now)
-        self.msg = f"PERCEIVE: {colour} box at {det['center_px']}"
+        self.msg = f"PERCEIVE: {colour} box at {det['center_px']} - waiting until it lies still"
         return self._hold()
 
     # ---------------------------------------------------------------- runner interface
