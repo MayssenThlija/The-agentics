@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboRecover</title>
+<style>
+  :root{--bg:#0b0f17;--card:#131a26;--line:#1f2937;--txt:#e6edf7;--mut:#7f8ca3;
+        --ok:#22c55e;--bad:#ef4444;--warn:#facc15}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font-family:Inter,system-ui,Segoe UI,Roboto,sans-serif;padding:28px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:16px;
+         flex-wrap:wrap;margin-bottom:22px}
+  h1{margin:0;font-size:28px;letter-spacing:-.5px}
+  .sub{color:var(--mut);font-size:14px;margin-top:4px}
+  .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pill,input,select,button{background:var(--card);border:1px solid var(--line);color:var(--txt);
+        border-radius:999px;padding:9px 16px;font-size:14px;font-family:inherit}
+  .pill{display:flex;align-items:center;gap:10px}
+  input{width:230px}
+  button{cursor:pointer;color:var(--mut)} button:hover{color:var(--txt)}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--bad)}
+  .dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  main{display:grid;grid-template-columns:1fr 380px;gap:22px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:20px}
+  .video{position:relative;padding:10px}
+  .video img{width:100%;border-radius:14px;display:block;background:#000;min-height:360px}
+  .live{position:absolute;top:24px;left:24px;background:#000a;border-radius:999px;
+        padding:6px 14px;font-size:13px;font-weight:700;display:flex;gap:8px;align-items:center}
+  .live i{width:8px;height:8px;border-radius:50%;background:var(--bad);animation:b 1.2s infinite}
+  @keyframes b{50%{opacity:.25}}
+  .label{color:var(--mut);font-size:12px;letter-spacing:1.5px;text-transform:uppercase}
+  #result{font-size:50px;font-weight:800;margin:10px 0;transition:color .3s}
+  .SUCCESS{color:var(--ok)} .FAILURE{color:var(--bad)} .UNCERTAIN{color:var(--warn)}
+  #resultCard{transition:border-color .3s,box-shadow .3s}
+  #resultCard.SUCCESS{border-color:var(--ok);box-shadow:0 0 30px #22c55e30}
+  #resultCard.FAILURE{border-color:var(--bad);box-shadow:0 0 30px #ef444430}
+  .side{display:flex;flex-direction:column;gap:22px}
+  .stats{display:flex;gap:28px;margin-top:10px}
+  .stats b{font-size:32px;display:block}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{border:1px solid var(--line);border-radius:12px;padding:6px 12px;font-size:13px}
+  .chip.drop{border-color:var(--ok);color:var(--ok)}
+  .log{margin-top:10px;font-size:14px;display:flex;flex-direction:column;gap:8px}
+  .log span{color:var(--mut);margin-right:10px;font-variant-numeric:tabular-nums}
+  @media(max-width:900px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>RoboRecover</h1><div class="sub">Self-correcting pick &amp; place · SO-101</div></div>
+  <div class="bar">
+    <input id="url" placeholder="http://10.172.216.173:8000">
+    <button onclick="saveUrl()">Connect</button>
+    <select id="target" onchange="reset()">
+      <option value="">All objects</option>
+      <option value="orange_box">orange_box</option>
+      <option value="black_box">black_box</option>
+    </select>
+    <div class="pill"><span class="dot" id="conn"></span><span id="connText">Offline</span></div>
+  </div>
+</header>
+<main>
+  <section class="card video">
+    <div class="live"><i></i>LIVE</div>
+    <img id="cam" alt="camera">
+  </section>
+  <section class="side">
+    <div class="card" id="resultCard">
+      <div class="label">Placement</div>
+      <div id="result" class="UNCERTAIN">UNCERTAIN</div>
+      <div class="sub" id="hint">Enter the perception server address</div>
+    </div>
+    <div class="card">
+      <div class="label">On the scene</div>
+      <div class="stats">
+        <div><b id="nDrop">0</b><span class="sub">in zone</span></div>
+        <div><b id="nTable">0</b><span class="sub">on table</span></div>
+        <div><b id="nOk">0</b><span class="sub">successes</span></div>
+        <div><b id="nBad">0</b><span class="sub">failures</span></div>
+      </div>
+      <div class="chips" id="chips"></div>
+    </div>
+    <div class="card">
+      <div class="label">Event log</div>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+let base = (params.get('server') || localStorage.getItem('perceptionUrl') || '').replace(/\/$/, '');
+$('url').value = base;
+let last = null, ok = 0, bad = 0;
+const hints = {SUCCESS:'Object is inside the zone', FAILURE:'Object is not in the zone',
+               UNCERTAIN:'No object visible or camera offline'};
+
+function saveUrl(){ base = $('url').value.replace(/\/$/, ''); localStorage.setItem('perceptionUrl', base); }
+function reset(){ last = null; ok = bad = 0; $('log').innerHTML = ''; $('nOk').textContent = 0; $('nBad').textContent = 0; }
+function logEvent(msg){
+  const d = document.createElement('div');
+  d.innerHTML = `<span>${new Date().toLocaleTimeString('en-GB')}</span>${msg}`;
+  $('log').prepend(d);
+  while ($('log').children.length > 8) $('log').lastChild.remove();
+}
+async function getJson(path){
+  const c = new AbortController(); setTimeout(() => c.abort(), 1500);
+  const r = await fetch(base + path, {signal: c.signal});
+  return r.json();
+}
+function setOnline(on){
+  $('conn').className = 'dot' + (on ? ' on' : '');
+  $('connText').textContent = on ? 'Camera connected' : 'Offline';
+}
+function verdict(objs, online){
+  if (!online || objs.length === 0) return 'UNCERTAIN';
+  return objs.every(o => o.zone === 'drop') ? 'SUCCESS' : 'FAILURE';
+}
+async function tick(){
+  if (!base) return;
+  let online = false, objs = [];
+  try {
+    const h = await getJson('/health');
+    online = h.camera_ok && h.drop_zone_found;
+    if (!h.drop_zone_found) $('hint').textContent = 'Drop zone not found: capture the background';
+    const t = $('target').value;
+    const o = await getJson('/objects' + (t ? '?label=' + t : ''));
+    objs = o.objects || [];
+  } catch(e) { online = false; }
+  setOnline(online);
+  const v = verdict(objs, online);
+  $('result').textContent = v; $('result').className = v;
+  $('resultCard').className = 'card ' + v;
+  if (online) $('hint').textContent = hints[v];
+  $('nDrop').textContent = objs.filter(o => o.zone === 'drop').length;
+  $('nTable').textContent = objs.filter(o => o.zone !== 'drop').length;
+  $('chips').innerHTML = objs.map(o =>
+    `<div class="chip ${o.zone}">${o.label} · ${o.zone === 'drop' ? 'in zone' : 'on table'}</div>`).join('');
+  if (v !== last && last !== null) {
+    if (v === 'SUCCESS') { ok++; logEvent('Inside the zone'); }
+    if (v === 'FAILURE') { bad++; logEvent('Outside the zone'); }
+    $('nOk').textContent = ok; $('nBad').textContent = bad;
+  }
+  last = v;
+}
+function refreshImage(){
+  if (!base) return setTimeout(refreshImage, 500);
+  const img = new Image();
+  img.onload = () => { $('cam').src = img.src; setTimeout(refreshImage, 120); };
+  img.onerror = () => setTimeout(refreshImage, 800);
+  img.src = base + '/image.jpg?t=' + Date.now();
+}
+setInterval(tick, 400); tick(); refreshImage();
+</script>
+</body>
+</html>

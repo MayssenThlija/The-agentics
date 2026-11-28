@@ -20,6 +20,11 @@ SO-101 recording (standard LeRobot dataset in /data/local/so101_boxes).
                             # act | smolvla | pi05, served by `make policy-server MODEL=...` on
                             # the GPU PC (-e ENDPOINT=tcp/10.66.66.10:7447 is the default)
 
+  docker run --rm -p 8080:8080 so101-rec dashboard [http://<perception laptop>:8000]
+                            # RoboRecover dashboard (OAK view, in-zone verdict, event log) at
+                            # http://localhost:8080. No arms/cameras needed, runs next to the others.
+                            # Default server: $PERCEPTION_URL or http://10.172.216.173:8000
+
 Arms: share them in longcable, the container attaches them itself (USB/IP).
 Cameras: on the Mac   docker run --rm so101-rec mac-cams > mac_cams.sh && bash mac_cams.sh 1 2
          (plain ffmpeg, downloaded automatically; first number -> wrist, second -> front)
@@ -45,6 +50,12 @@ case "${1:-}" in
   rollout) MODE=rollout; RMODEL=${2:-act}; TASK=${3:-grasp the orange box} ;;
   streamer|oak) cat /opt/so101/cam_stream.py; exit 0 ;;
   mac-cams) cat /opt/so101/mac_cams.sh; exit 0 ;;
+  dashboard)   # static page; the BROWSER polls the perception server directly (it sends CORS *)
+    url=${2:-${PERCEPTION_URL:-http://10.172.216.173:8000}}; url=${url%/}
+    port=${DASH_PORT:-8080}
+    echo ">> RoboRecover dashboard: http://localhost:$port/?server=$url"
+    echo "   (published port must match: docker run -p $port:$port ...; Ctrl+C stops it)"
+    exec python -m http.server "$port" --bind 0.0.0.0 --directory /opt/so101/dashboard ;;
   check) MODE=check ;;
   preview|cams) MODE=preview ;;
   ""|-h|--help) usage; exit 0 ;;

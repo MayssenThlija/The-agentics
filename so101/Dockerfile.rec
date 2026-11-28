@@ -43,6 +43,7 @@ COPY scripts/mjpeg_relay.py /opt/so101/mjpeg_relay.py
 COPY scripts/mac_cams.sh /opt/so101/mac_cams.sh
 COPY scripts/tui_record.py /opt/so101/tui_record.py
 COPY scripts/cam_preview.py /opt/so101/cam_preview.py
+COPY scripts/dashboard /opt/so101/dashboard
 ENV PATH=/opt/lerobot/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HF_HOME=/data/.hf \

@@ -472,6 +472,8 @@ def tui_record(cfg: RecordConfig) -> None:
     saver = threading.Thread(target=saver_loop, daemon=True)
     saver.start()
 
+    stream_saver = None
+
     def fresh_buffer(index: int) -> None:
         writer.episode_buffer = writer._create_episode_buffer(episode_index=index)
 
@@ -488,6 +490,11 @@ def tui_record(cfg: RecordConfig) -> None:
                     break
                 if ui.pending != "start":
                     continue
+                while stream_saver is not None and stream_saver.is_alive():  # last save still closing:
+                    ui.msg = "starting as soon as the last save is done"     # keep teleop running meanwhile
+                    record_loop(**loop_args, dataset=None, control_time_s=0.1, single_task=ui.task)
+                if ui.pending == "quit":
+                    break
                 task = ui.task
                 fresh_buffer(next_index)
                 ui.pending, ui.msg, ui.phase = None, "", 0
@@ -501,17 +508,21 @@ def tui_record(cfg: RecordConfig) -> None:
                     fresh_buffer(next_index)
                     ui.discarded += 1
                     ui.note(f"{YELLOW}discarded{RESET} episode ({seconds:.1f}s)")
-                elif d.streaming_encoding:  # video was encoded while recording: saving just closes files
+                elif d.streaming_encoding:  # finish the video + write data in the background: no freeze
+                    def bg_save(index=next_index, task=task, seconds=seconds) -> None:
+                        try:
+                            dataset.save_episode()
+                            ui.saved += 1
+                            ui.add_episode(index, task, seconds)
+                            ui.note(f"{GREEN}saved{RESET} episode {index}  \"{task}\"  {seconds:.1f}s")
+                        except Exception as e:  # noqa: BLE001
+                            ui.note(f"{RED}saving episode {index} failed: {e!r}{RESET}")
+                        finally:
+                            ui.saving = False
+
                     ui.saving = True
-                    try:
-                        dataset.save_episode()
-                        ui.saved += 1
-                        ui.add_episode(next_index, task, seconds)
-                        ui.note(f"{GREEN}saved{RESET} episode {next_index}  \"{task}\"  {seconds:.1f}s")
-                    except Exception as e:  # noqa: BLE001
-                        ui.note(f"{RED}saving episode {next_index} failed: {e!r}{RESET}")
-                    finally:
-                        ui.saving = False
+                    stream_saver = threading.Thread(target=bg_save)
+                    stream_saver.start()
                     next_index += 1
                 else:  # encode from images in the background while the next episode records
                     buf = writer.episode_buffer
@@ -525,6 +536,8 @@ def tui_record(cfg: RecordConfig) -> None:
                 ui.note("finishing saves...")
             save_q.put(None)
             saver.join()
+            if stream_saver is not None:
+                stream_saver.join()
     finally:
         import signal as _sig
         _sig.signal(_sig.SIGINT, _sig.SIG_IGN)  # a 2nd Ctrl+C must not abort finalize()
