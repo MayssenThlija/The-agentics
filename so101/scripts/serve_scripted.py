@@ -52,6 +52,13 @@ MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", 2))
 MAX_PAN_FIX = float(os.environ.get("MAX_PAN_FIX", 20))
 LIB = Path(os.environ.get("LIBRARY", "/data/scripted/library.pkl"))
 CAMS = ("front", "wrist")
+OUTCOMES = LIB.parent / "outcomes.json"   # every attempt: demo, box pixel, ok -> failed demos are not repeated
+NEAR_PX = 60
+MAX_DEMO_PX = float(os.environ.get("MAX_DEMO_PX", 120))   # box farther than this from every demo: refuse
+
+
+def demo_name(d):
+    return f"{Path(d['root']).name}#{d['episode']}"
 
 
 def smooth(n):
@@ -64,6 +71,7 @@ class ScriptedRunner:
         self.lib = lib
         box_area = float(np.median([0.8 * d["bbox"][2] * d["bbox"][3] for d in lib["episodes"]]))
         self.scene = vision.Scene(lib["bg"], lib["roi"], lib.get("ref"), box_area)
+        self.drop_poly = lib.get("drop_poly")
         self.coef = lib["pan_coef"]
         self.lo, self.hi = lib["lo"] - 3, lib["hi"] + 3
         img = lambda c: FeatureSpec(f"observation.images.{c}", (480, 640, 3), "uint8", "rgb", (), f"rgb-{c}-v1")
@@ -76,6 +84,8 @@ class ScriptedRunner:
         self.frame, self.frame_t, self.cam = None, 0.0, None
         self.history = []
         self.successes = self.failures = 0
+        self.verdict, self.verdict_text = "UNCERTAIN", "no attempt yet"
+        self.outcomes = json.loads(OUTCOMES.read_text()) if OUTCOMES.is_file() else []
         self.reset()
 
     # ---------------------------------------------------------------- state machine
@@ -83,7 +93,8 @@ class ScriptedRunner:
         with self.lock:
             self.phase, self.plan, self.hold, self.task = "look", None, None, None
             self.seen, self.tried, self.attempt = [], set(), 0
-            self.pick_px, self.demo, self.pan_fix, self.t0 = None, None, 0.0, 0.0
+            self.pick_px, self.demo, self.demo_id, self.pan_fix, self.t0 = None, None, None, 0.0, 0.0
+            self.t_check, self.checked, self.t_look = 0, True, 0.0
             self.msg = "waiting for /start" if full else "paused"
 
     def _event(self, text):
@@ -94,6 +105,21 @@ class ScriptedRunner:
     def _pan(self, px):
         return float(poly(px[0], px[1]) @ self.coef)
 
+    # ---- outcome memory: never pick a demo again that already failed for a box near this spot
+    def _remember(self, ok):
+        if self.demo_id is None or self.pick_px is None:
+            return
+        self.outcomes.append({"demo": self.demo_id, "px": [int(v) for v in self.pick_px], "ok": bool(ok),
+                              "time": time.strftime("%H:%M:%S")})
+        try:
+            OUTCOMES.write_text(json.dumps(self.outcomes, indent=0))
+        except OSError as exc:
+            log.warning("cannot save %s: %s", OUTCOMES, exc)
+
+    def _record(self, demo_id, px):
+        near = [o for o in self.outcomes if o["demo"] == demo_id and np.hypot(o["px"][0] - px[0], o["px"][1] - px[1]) < NEAR_PX]
+        return sum(not o["ok"] for o in near), sum(o["ok"] for o in near)
+
     def _make_plan(self, det, task, q):
         colour, kind = vision.colour_of(task), vision.kind_of(task)
         eps = self.lib["episodes"]
@@ -101,9 +127,15 @@ class ScriptedRunner:
                  or [d for d in eps if d["colour"] == colour] or eps)
         fresh = [d for d in cands if id(d) not in self.tried] or cands
         px = np.array(det["center_px"], float)
-        d = min(fresh, key=lambda e: np.hypot(*(np.array(e["px"]) - px)))
+
+        def cost(e):    # near box position first; failed here before -> far back; worked here -> preferred
+            fails, wins = self._record(demo_name(e), px)
+            return float(np.hypot(*(np.array(e["px"]) - px))) + 150 * fails - 25 * wins
+
+        d = min(fresh, key=cost)
         self.tried.add(id(d))
-        a = d["actions"].copy()
+        a0 = d["actions"]
+        a = a0.copy()
         moving = np.where(np.abs(a - a[0]).max(1) > 1.5)[0]
         t_start = max(0, int(moving[0]) - 3) if len(moving) else 0
         tc = d["t_close"]
@@ -112,6 +144,9 @@ class ScriptedRunner:
         # turn towards the actual box until it is grasped and lifted, then follow the demo to the carton
         w = np.interp(t, [t_start, t_start + 20, tc + 10, tc + 45], [0, 1, 1, 0])
         a[:, 0] += w * fix
+        # grasp check: once the arm has turned away towards the drop (pan moved > 12 deg after closing)
+        away = np.where((t > tc + 10) & (np.abs(a0[:, 0] - a0[tc, 0]) > 12))[0]
+        t_chk = int(away[0]) if len(away) else min(len(a0) - 1, tc + 60)
         a = a[t_start:]
         still = np.where(np.abs(np.diff(a, axis=0)).max(1) > 0.3)[0]
         if len(still):
@@ -125,11 +160,51 @@ class ScriptedRunner:
         lead = q[None] + (a[0] - q)[None] * smooth(n_in)[:, None]
         plan = np.clip(np.vstack([lead, a, np.repeat(a[-1:], 10, 0)]), self.lo, self.hi).astype(np.float32)
         self.plan, self.t0, self.pick_px, self.pan_fix = plan, time.monotonic(), det["center_px"], fix
-        self.demo = f"{Path(d['root']).name}#{d['episode']} (box was {np.hypot(*(np.array(d['px']) - px)):.0f}px away)"
+        self.t_check, self.checked = min(len(plan) - 1, n_in + int((t_chk - t_start) / SPEED)), False
+        fails, wins = self._record(demo_name(d), px)
+        self.demo_id = demo_name(d)
+        self.demo = (f"{self.demo_id} (box was {np.hypot(*(np.array(d['px']) - px)):.0f}px away"
+                     + (f", failed here {fails}x" if fails else "") + (f", worked here {wins}x" if wins else "") + ")")
         self.attempt += 1
         self.phase = "act"
+        self.verdict, self.verdict_text = "UNCERTAIN", f"attempt {self.attempt}/{MAX_ATTEMPTS} running"
         self._event(f"ACT attempt {self.attempt}/{MAX_ATTEMPTS}: {colour} box at {det['center_px']}, "
                     f"demo {self.demo}, pan fix {fix:+.1f} deg, {len(plan) / FPS:.1f}s")
+
+    def _glide_home(self, pose, now):
+        rest = self.plan[-1]
+        n = int(np.clip(np.abs(rest[:5] - pose[:5]).max() / 40 * FPS, 8, 75))
+        self.plan = (pose[None] + (rest - pose)[None] * smooth(n)[:, None]).astype(np.float32)
+        self.t0, self.phase, self.checked = now, "return", True
+
+    def _failed(self, det, task, q, rgb, now, pose, where):
+        """A failed attempt: remember it, never repeat it; retry differently or go home and wait."""
+        self._remember(False)
+        self.failures += 1
+        if (self.attempt < MAX_ATTEMPTS and det is not None and not self.in_drop(det, vision.kind_of(task))
+                and min(float(np.hypot(*(np.array(d["px"]) - det["center_px"]))) for d in self.lib["episodes"]
+                        if d["colour"] == vision.colour_of(task)) <= MAX_DEMO_PX):
+            self._event(f"FAILURE {where}: box still at {det['center_px']} - stop, retry with a different demo")
+            self._make_plan(det, task, pose)
+            return self._step(q, rgb, task, now)
+        self.verdict, self.verdict_text = "FAILURE", (f"failed {where}, {self.attempt} attempts - move the box "
+                                                     f"a bit or /reset to try again")
+        self._event(f"FAILURE {where} after {self.attempt} attempts - back to rest, waiting")
+        self._glide_home(pose, now)
+        return self._step(q, rgb, task, now)
+
+    def in_drop(self, det, kind="carton"):
+        """Box already delivered: inside the learned carton region (or the yellow zone for zone tasks)."""
+        if det is None or det.get("center_px") is None:
+            return False
+        if kind == "zone":
+            return self.scene.in_zone(det)
+        return self.drop_poly is not None and cv2.pointPolygonTest(
+            self.drop_poly, tuple(float(v) for v in det["center_px"]), False) >= 0
+
+    def _find_on_table(self, colour, kind, rgb):
+        det = self.scene.find(colour, rgb)
+        return None if self.in_drop(det, kind) else det
 
     def _hold(self):
         return np.repeat(self.hold[None], N, 0)
@@ -141,44 +216,64 @@ class ScriptedRunner:
             self.task, self.phase, self.plan, self.tried, self.attempt, self.seen = task, "look", None, set(), 0, []
         if self.hold is None:
             self.hold = q.copy()
-        colour = vision.colour_of(task)
-        if self.phase == "act":
+        colour, kind = vision.colour_of(task), vision.kind_of(task)
+        if self.phase in ("act", "return"):
             s = int(round((now - self.t0) * FPS)) + 1
+            if not self.checked and s >= self.t_check:
+                self.checked = True
+                det = self.scene.find(colour, rgb)
+                if det is not None and np.hypot(*(np.array(det["center_px"]) - self.pick_px)) < 35:
+                    return self._failed(det, task, q, rgb, now, self.plan[min(s, len(self.plan) - 1)],
+                                        "at the grasp (box did not come along)")
+                self.msg = "CHECK: box left its spot - carrying it"
             if s < len(self.plan):
                 seg = self.plan[s: s + N]
                 return np.vstack([seg, np.repeat(self.plan[-1:], N - len(seg), 0)])
-            self.hold, self.phase, self.t_verify = self.plan[-1].copy(), "verify", now
+            self.hold = self.plan[-1].copy()
+            if self.phase == "return":
+                self.phase = "done"
+                return self._hold()
+            self.phase, self.t_verify = "verify", now
             self.msg = "VERIFY: looking at the table"
         if self.phase == "verify":
             if now - self.t_verify < 1.0:
                 return self._hold()
             det = self.scene.find(colour, rgb)
             moved = det is None or np.hypot(*(np.array(det["center_px"]) - self.pick_px)) > 40
-            ok = det is None if vision.kind_of(task) == "carton" else (
-                self.scene.in_zone(det) if vision.kind_of(task) == "zone" else moved)
-            if ok:
-                self.successes += 1
-                self._event(f"VERIFY: SUCCESS ({colour} box gone from the table) - put the next box down")
-                self.phase, self.tried, self.attempt, self.seen = "look", set(), 0, []
-                self.t_look = now + 2.0
-            elif self.attempt < MAX_ATTEMPTS and det is not None:
-                self._event(f"VERIFY: FAILURE, box still at {det['center_px']} - retry with the next-nearest demo")
-                self._make_plan(det, task, self.hold)
-                return self._step(q, rgb, task, now)
-            else:
-                self.failures += 1
-                self._event(f"VERIFY: FAILURE after {self.attempt} attempts - /reset or a new /subtask to try again")
-                self.phase = "done"
+            ok = (det is None or self.in_drop(det)) if kind == "carton" else (
+                self.scene.in_zone(det) if kind == "zone" else moved)
+            if not ok:
+                return self._failed(det, task, q, rgb, now, self.hold, "after the move")
+            self._remember(True)
+            self.successes += 1
+            where = {"carton": "in the carton", "zone": "in the zone"}.get(kind, "picked up")
+            self.verdict, self.verdict_text = "SUCCESS", f"{colour} box {where} (attempt {self.attempt})"
+            self._event(f"VERIFY: SUCCESS, {colour} box {where} - put the next box down")
+            self.phase, self.tried, self.attempt, self.seen = "look", set(), 0, []
+            self.t_look = now + 2.0
             return self._hold()
-        if self.phase == "done":
-            return self._hold()
+        if self.phase == "done":   # wait at rest until the box is moved (then try fresh) or /reset
+            det = self._find_on_table(colour, kind, rgb)
+            if det is None or self.pick_px is None or np.hypot(*(np.array(det["center_px"]) - self.pick_px)) < 40:
+                return self._hold()
+            self._event(f"box moved to {det['center_px']} - trying again")
+            self.phase, self.tried, self.attempt, self.seen = "look", set(), 0, []
         # look: plan once the box was seen at the same place in 2 consecutive frames
         if now < getattr(self, "t_look", 0):
             return self._hold()
-        det = self.scene.find(colour, rgb)
+        det = self._find_on_table(colour, kind, rgb)
         if det is None:
             self.seen = []
             self.msg = f"PERCEIVE: no {colour} box on the table"
+            return self._hold()
+        same = [d for d in self.lib["episodes"] if d["colour"] == colour]
+        if not same:                              # no demo -> no plan; never fake one from another colour
+            self.msg = f"no recorded demos for the {colour} box - only: {sorted({d['colour'] for d in self.lib['episodes']})}"
+            return self._hold()
+        near = min(float(np.hypot(*(np.array(d["px"]) - det["center_px"]))) for d in same)
+        if near > MAX_DEMO_PX:                    # too far from anything demonstrated -> do not guess
+            self.msg = (f"{colour} box at {det['center_px']} is {near:.0f}px from every demo - "
+                        f"move it closer to where it was in the recordings")
             return self._hold()
         self.seen = (self.seen + [det["center_px"]])[-2:]
         if len(self.seen) == 2 and np.hypot(*np.subtract(*self.seen)) < 15:
@@ -217,6 +312,7 @@ class ScriptedRunner:
                     "camera": self.cam, "camera_match": round(self.scene.match(self.frame), 1) if self.frame is not None else None,
                     "frame_age_s": round(time.monotonic() - self.frame_t, 2) if self.frame is not None else None,
                     "successes": self.successes, "failures": self.failures, "history": self.history,
+                    "verdict": self.verdict, "verdict_text": self.verdict_text, "remembered_attempts": len(self.outcomes),
                     "library_demos": len(self.lib["episodes"]),
                     "table_lab": [round(float(v), 1) for v in self.scene.last_table] if self.scene.last_table is not None else None,
                     "box_ref_lab": self.lib.get("ref")}
@@ -225,13 +321,27 @@ class ScriptedRunner:
 # -------------------------------------------------------------------- HTTP: team dashboard API
 PANEL = """<div id="scr" style="position:fixed;right:12px;bottom:12px;max-width:440px;background:#111c;color:#eee;
 font:13px/1.4 system-ui;padding:10px 12px;border-radius:10px;z-index:9;white-space:pre-wrap"></div>
-<script>async function scr(){try{const s=await (await fetch(base+'/status')).json();
-document.getElementById('scr').textContent=`SCRIPTED CONTROLLER  ${s.phase.toUpperCase()}  attempt ${s.attempt}/${s.max_attempts}
+<script>
+// The verdict comes from the controller's own check (box in the carton / zone, grasp check), not from
+// "are all objects inside the yellow zone" - other things on the table made that say FAILURE.
+let scrS = null;
+verdict = function () { return scrS ? scrS.verdict : 'UNCERTAIN'; };
+logEvent = function () {};
+async function scr() { try {
+  const s = await (await fetch(base + '/status')).json(); scrS = s;
+  hints.SUCCESS = hints.FAILURE = hints.UNCERTAIN = s.verdict_text;
+  $('result').textContent = s.verdict; $('result').className = s.verdict; $('resultCard').className = 'card ' + s.verdict;
+  $('hint').textContent = s.verdict_text;
+  ok = s.successes; bad = s.failures; $('nOk').textContent = ok; $('nBad').textContent = bad;
+  $('log').innerHTML = s.history.slice(0, 8).map(h => `<div><span>${h.slice(0, 8)}</span>${h.slice(9)}</div>`).join('');
+  $('scr').textContent = `SCRIPTED CONTROLLER  ${s.phase.toUpperCase()}  attempt ${s.attempt}/${s.max_attempts}
 ${s.message}
-task: ${s.task||'-'}   camera: ${s.camera||'-'} (match ${s.camera_match})
-demo: ${s.demo||'-'}   pan fix ${s.pan_fix_deg} deg
-success ${s.successes}   failure ${s.failures}
-`+s.history.slice(0,5).join('\\n')}catch(e){}}setInterval(scr,500);scr();</script>"""
+task: ${s.task || '-'}   camera: ${s.camera || '-'}
+demo: ${s.demo || '-'}   pan fix ${s.pan_fix_deg} deg
+remembered attempts: ${s.remembered_attempts}`;
+} catch (e) {} }
+setInterval(scr, 400); scr();
+</script>"""
 
 
 def http_server(runner, port):
@@ -253,10 +363,17 @@ def http_server(runner, port):
         def _json(self, obj, code=200):
             self._send(code, json.dumps(obj, indent=1).encode(), "application/json")
 
-        def _objects(self, frame):
-            objs = runner.scene.objects(frame)
+        def _objects(self, frame, everything=False):
+            objs = [o for o in runner.scene.objects(frame) if everything or o["label"] != "object"]
             for o in objs:
-                o.update(zone="drop" if runner.scene.in_zone(o) else "table", height_mm=None, seen="1/1")
+                o.update(zone="drop" if runner.scene.in_zone(o) or runner.in_drop(o) else "table",
+                         height_mm=None, seen="1/1")
+            st = runner.status()
+            if (st["verdict"] == "SUCCESS" and vision.kind_of(st["task"] or "") == "carton"
+                    and not any(o["label"].endswith("_box") for o in objs)):
+                colour = vision.colour_of(st["task"])
+                objs.append({"label": f"{colour}_box", "color": colour, "zone": "drop", "where": "carton",
+                             "center_px": None, "bbox": None, "height_mm": None, "seen": "verified by the controller"})
             return objs
 
         def do_GET(self):
@@ -283,7 +400,7 @@ def http_server(runner, port):
                     return self._json({"objects": [], "in_drop": False, "count": 0})
                 frame = runner.lib["bg"]
             if u.path == "/objects":
-                objs = [o for o in self._objects(frame)
+                objs = [o for o in self._objects(frame, bool(q.get("all")))
                         if (not q.get("label") or o["label"] == q["label"])
                         and (not q.get("color") or o["color"] == q["color"])
                         and (not q.get("zone") or o["zone"] == q["zone"])]
@@ -298,9 +415,11 @@ def http_server(runner, port):
             if u.path == "/image.jpg":
                 st = runner.status()
                 marks = [(runner.pick_px, (0, 255, 0))] if runner.pick_px is not None else []
-                img = vision.annotate(frame, self._objects(frame), runner.scene.zone,
+                img = vision.annotate(frame, [o for o in self._objects(frame) if o.get("bbox")], runner.scene.zone,
                                       [f"{st['phase'].upper()}  attempt {st['attempt']}/{MAX_ATTEMPTS}",
                                        st["message"][:70]], roi=runner.scene.roi, marks=marks)
+                if runner.drop_poly is not None:
+                    cv2.polylines(img, [runner.drop_poly], True, (255, 255, 0), 2)
                 return self._send(200, cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes(), "image/jpeg")
             self._json({"error": "unknown path", "endpoints": ["/", "/dashboard", "/status", "/health",
                                                                 "/objects", "/check_drop", "/image.jpg"]}, 404)

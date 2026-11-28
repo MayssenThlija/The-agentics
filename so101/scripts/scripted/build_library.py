@@ -140,9 +140,29 @@ def main(roots, max_match=20.0):
     errs = np.array(errs)
     print(f">> Lab detection vs bootstrap on {len(errs)} demo frames: {(errs < 15).sum()} same box, "
           f"{(errs == 999).sum()} missed, {((errs >= 15) & (errs < 999)).sum()} other blob")
+    # drop region = where the box ended up in the demos (inside the carton, seen from above)
+    box_area = float(np.median([0.8 * d["bbox"][2] * d["bbox"][3] for d in lib]))
+    seen_end = vision.Scene(bg, roi, ref, box_area)
+    ends = []
+    for r, _ in rows:
+        if cam in r["ends"]:
+            d = seen_end.find(vision.colour_of(r["task"]), r["ends"][cam])
+            if d:
+                ends.append(d["center_px"])
+    drop_poly = None
+    if len(ends) >= 3:
+        P = np.array(ends, float)
+        P = P[np.hypot(*(P - np.median(P, 0)).T) < 100]           # the cluster, not stray boxes
+        if len(P) >= 3:
+            m = np.zeros(bg.shape[:2], np.uint8)
+            cv2.fillConvexPoly(m, cv2.convexHull(P.astype(np.int32)), 255)
+            m = cv2.dilate(m, np.ones((61, 61), np.uint8))
+            drop_poly = max(cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
+    print(f">> drop region (box seen there at the end of {len(ends)} demos): "
+          f"{cv2.boundingRect(drop_poly) if drop_poly is not None else 'none'}")
     allact = np.concatenate([d["actions"] for d in lib])
     out = {"episodes": lib, "pan_coef": coef, "lo": allact.min(0), "hi": allact.max(0),
-           "cam": cam, "bg": bg, "roi": roi, "ref": ref}
+           "cam": cam, "bg": bg, "roi": roi, "ref": ref, "drop_poly": drop_poly}
     with open(OUT / "library.pkl", "wb") as f:
         pickle.dump(out, f)
     cv2.imwrite(str(OUT / "background.jpg"), cv2.cvtColor(bg, cv2.COLOR_RGB2BGR))
