@@ -1,0 +1,9 @@
+DRY_RUN = True
+CAMERA_SOURCE = 0   # 0 = webcam, or "data/test1.mp4" for a video
+
+BOX_COLOR_LOWER = (0, 100, 100)
+BOX_COLOR_UPPER = (30, 255, 255)
+
+MAX_CORRECTION_PIXELS = 25
+MAX_ATTEMPTS = 2
+MOVE_THRESHOLD_PIXELS = 30
