@@ -1,0 +1,5 @@
+# SO-101 servo boards of this kit, keyed on USB serial (works for direct USB and usbip).
+# Install:  sudo cp host/99-so101.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
+# (or regenerate interactively for other boards: ./host/udev-setup.sh)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", ATTRS{serial}=="5B91028598", SYMLINK+="so101_follower", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", ATTRS{serial}=="5B91030414", SYMLINK+="so101_leader", MODE="0666"

@@ -1,0 +1,45 @@
+# Remote-inference policy server for one SO-101 follower with one "front" camera.
+# Run on any GPU box (this PC, or an H100 node): make policy-server  /  cluster/policy-server.sbatch
+# The robot computer then runs: make rollout-remote ENDPOINT=tcp/<server-or-tunnel>:7447
+#
+# Adapt together with your dataset: checkpoint path, camera names/resolution, fps.
+# Every field can be overridden on the CLI, e.g. --model.repo_or_path=<hf_user>/<policy>.
+# Upstream reference: /opt/lerobot/examples/remote_inference/server.yaml (docs: remote_inference.mdx)
+deployment: so101
+model:
+  repo_or_path: /data/outputs/train/act_so101/checkpoints/last/pretrained_model
+  revision: null        # pin a commit when using a Hub checkpoint
+  device: cuda
+execution:
+  supported_modes: [chunk]
+  action_fps: 30.0
+  action_deadline_s: 5.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+language:
+  enabled: false
+  deadline_s: 60.0
+zenoh:
+  mode: peer
+  # 0.0.0.0 so an SSH tunnel / LAN client can reach it. Plain TCP is NOT authenticated:
+  # only use on a trusted network or through an SSH tunnel (see README).
+  listen_endpoints: [tcp/0.0.0.0:7447]
+semantics: so101-degrees-gripper-percent-v1
+robot_type: so101_follower
+features:
+  - name: observation.state
+    shape: [6]
+    dtype: float32
+    names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+    semantics: so101-degrees-gripper-percent-v1
+  - name: observation.images.front
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-front-table-v1
+action_feature:
+  name: action
+  shape: [6]
+  dtype: float32
+  names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+  semantics: so101-degrees-gripper-percent-v1

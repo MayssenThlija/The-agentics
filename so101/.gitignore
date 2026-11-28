@@ -1,0 +1,13 @@
+.env
+data/*
+outputs/
+*.sif
+*.tar
+*.tar.gz
+__pycache__/
+.env.*
+!.env.example
+*.tar.zst
+cloud/.secrets
+cloud/.deadline
+!data/calibration/

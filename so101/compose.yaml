@@ -1,0 +1,76 @@
+# SO-101 / LeRobot services. Usually driven through the Makefile (`make help`).
+#
+#   docker compose run --rm so101 lerobot-find-port        # anything, with robot + GPU access
+#   docker compose run --rm train lerobot-train ...         # GPU only, no devices
+#   docker compose up policy-server                         # remote-inference server
+#
+# Host-side state lives in ./data (mounted at /data): HF cache + datasets, calibration,
+# training outputs, $HOME. Nothing important is kept inside the container.
+name: so101
+
+x-base: &base
+  image: ${IMAGE:-so101-lerobot:0.7.0}
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  init: true
+  stdin_open: true
+  tty: true
+  shm_size: 16gb          # DataLoader workers use /dev/shm
+  working_dir: /workspace
+  environment: &env
+    HOME: /data/home
+    USER: so101
+    HF_TOKEN: ${HF_TOKEN:-}
+    HF_USER: ${HF_USER:-}
+    DISPLAY: ${DISPLAY:-}
+    XAUTHORITY: /tmp/.Xauthority
+    PYTHONPATH: /workspace/scripts/py        # sitecustomize.py: opt-in LeRobot tweaks
+    LEROBOT_MOTOR_TIMEOUT_MS: ${MOTOR_TIMEOUT_MS:-}
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  # Robot computer: servo boards, cameras, teleop, record, local inference. Host network so
+  # Zenoh (remote inference), rerun and usbip-attached devices just work.
+  so101:
+    <<: *base
+    network_mode: host
+    group_add: [dialout, video, plugdev]
+    # Bind all of /dev + allow tty/video char devices by major number, so a robot that is
+    # plugged in (or usbip-attached) AFTER the container started is still usable.
+    device_cgroup_rules:
+      - "c 166:* rmw"   # /dev/ttyACM*  (Waveshare/Feetech boards, CH343 & co)
+      - "c 188:* rmw"   # /dev/ttyUSB*  (CH340 / FTDI / CP210x adapters)
+      - "c 81:* rmw"    # /dev/video*   (UVC cameras)
+      - "c 189:* rmw"   # /dev/bus/usb  (RealSense, raw USB)
+    volumes:
+      - ./:/workspace
+      - ${DATA_DIR:-./data}:/data
+      - /dev:/dev
+      - /run/udev:/run/udev:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ${XAUTHORITY:-/dev/null}:/tmp/.Xauthority:ro
+
+  # Training / eval: GPU, no hardware access.
+  train:
+    <<: *base
+    volumes:
+      - ./:/workspace
+      - ${DATA_DIR:-./data}:/data
+
+  # Remote-inference policy server (robot connects with `make rollout-remote`).
+  policy-server:
+    <<: *base
+    network_mode: host
+    tty: false
+    stdin_open: false
+    volumes:
+      - ./:/workspace
+      - ${DATA_DIR:-./data}:/data
+    command:
+      - lerobot-policy-server
+      - --config_path=/workspace/configs/policy_server.yaml

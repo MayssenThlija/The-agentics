@@ -1,0 +1,5 @@
+*
+!scripts/
+!configs/
+!data/calibration/
+!data/calibration/**
