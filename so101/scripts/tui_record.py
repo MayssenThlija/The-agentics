@@ -127,6 +127,83 @@ def apply_deletions(root, repo_id: str) -> None:
     print(f"deleted {len(marks)} episode(s)", flush=True)
 
 
+def _swap_file(root) -> str:
+    return os.path.join(str(root), "so101_swap.json")
+
+
+def load_swap(root) -> set[int]:
+    try:
+        import json
+
+        with open(_swap_file(root)) as f:
+            return {int(i) for i in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def save_swap(root, marks: set[int]) -> None:
+    import json
+
+    try:
+        if marks:
+            with open(_swap_file(root), "w") as f:
+                json.dump(sorted(marks), f)
+        elif os.path.exists(_swap_file(root)):
+            os.remove(_swap_file(root))
+    except OSError:
+        pass
+
+
+def apply_swaps(root, marks: set[int]) -> None:
+    """Swap the two cameras for the given episodes: only the episode->video-segment pointers and
+    per-episode stats in meta/episodes are exchanged, no video is re-encoded."""
+    import json
+    import shutil
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = Path(root)
+    if not marks or not (root / "meta" / "info.json").exists():
+        save_swap(root, set())
+        return
+    info = json.load(open(root / "meta" / "info.json"))
+    cams = [k for k, v in info["features"].items() if k.startswith("observation.images.") and v.get("dtype") == "video"]
+    if len(cams) != 2:
+        print(f"swap needs exactly 2 cameras, found {cams}")
+        save_swap(root, set())
+        return
+    a, b = cams
+    backup = root / "meta.before-swap"
+    shutil.rmtree(backup, ignore_errors=True)
+    shutil.copytree(root / "meta", backup)
+    done = 0
+    for f in sorted((root / "meta" / "episodes").rglob("*.parquet")):
+        t = pq.read_table(f)
+        df = t.to_pandas()
+        rows = df["episode_index"].isin(list(marks))
+        if not rows.any():
+            continue
+        for col in [c for c in df.columns if f"/{a}/" in c]:
+            other = col.replace(f"/{a}/", f"/{b}/")
+            if other in df.columns:
+                va, vb = df.loc[rows, col].copy(), df.loc[rows, other].copy()
+                df.loc[rows, col], df.loc[rows, other] = vb.values, va.values
+        pq.write_table(pa.Table.from_pandas(df, schema=t.schema, preserve_index=False), f)
+        done += int(rows.sum())
+    save_swap(root, set())
+    print(f"swapped {a.split('.')[-1]} <-> {b.split('.')[-1]} in {done} episode(s)", flush=True)
+
+
+def apply_pending(root, repo_id: str) -> None:
+    """Deletions first (they renumber episodes), then the per-episode camera swaps."""
+    swaps, deleted = load_swap(root), load_deleted(root)
+    apply_deletions(root, repo_id)
+    swaps = {i - sum(1 for d in deleted if d < i) for i in swaps if i not in deleted}
+    apply_swaps(root, swaps)
+
+
 class UI:
     """Key reader + status line. All state the main loop and the keys share lives here."""
 
@@ -147,6 +224,8 @@ class UI:
         self.counts: dict[str, int] = {}  # episodes per task (whole dataset)
         self.episodes: list[dict] = []     # {"i", "task", "s"} of saved episodes
         self.deleted: set[int] = set()     # marked in the web page, removed on quit
+        self.swaps: set[int] = set()       # episodes whose two camera videos get swapped on quit
+        self.cams: list[str] = []
         self.root = None
         self.msg = ""
         self.running = True
@@ -205,6 +284,11 @@ class UI:
         self.task_i = TASKS.index(current) if current in TASKS else 0
         self.msg = f"removed target \"{removed}\" from the list (its episodes stay in the dataset)"
 
+    def toggle_swap(self, i: int) -> None:
+        self.swaps.symmetric_difference_update({i})
+        save_swap(self.root, self.swaps)
+        self.msg = (f"episode {i}: cameras get swapped when you quit (q)" if i in self.swaps else f"episode {i}: swap cancelled")
+
     def toggle_delete(self, i: int) -> None:
         self.deleted.symmetric_difference_update({i})
         save_deleted(self.root, self.deleted)
@@ -220,8 +304,9 @@ class UI:
                 "glitches": self.glitches, "msg": self.msg, "phase": self.phase, "phases": PHASES,
                 "targets": [{"text": t, "count": self.counts.get(t, 0) - sum(
                     1 for e in self.episodes if e["task"] == t and e["i"] in self.deleted)} for t in TASKS],
-                "episodes": [{**e, "deleted": e["i"] in self.deleted} for e in self.episodes[-25:][::-1]],
-                "total": len(self.episodes) - len(self.deleted),
+                "episodes": [{**e, "deleted": e["i"] in self.deleted, "swapped": e["i"] in self.swaps}
+                             for e in self.episodes[-25:][::-1]],
+                "total": len(self.episodes) - len(self.deleted), "cams": self.cams,
                 "elapsed": round(time.time() - self.ep_start, 1) if self.recording else 0}
 
     def _keys(self) -> None:
@@ -265,6 +350,8 @@ class UI:
                     ui.add_task(query.get("text", [""])[0])
                 elif path.startswith("task/remove/") and path[12:].isdigit():
                     ui.remove_task(int(path[12:]))
+                elif path.startswith("episode/swap/") and path[13:].isdigit():
+                    ui.toggle_swap(int(path[13:]))
                 elif path.startswith("episode/delete/") and path[15:].isdigit():
                     ui.toggle_delete(int(path[15:]))
                 elif path == "phase/next":
@@ -372,8 +459,8 @@ def tui_record(cfg: RecordConfig) -> None:
     features["phase"] = {"dtype": "int64", "shape": (1,), "names": None, "info": {"labels": PHASES}}
     n_cams = len(getattr(robot, "cameras", {}) or {})
     d = cfg.dataset
-    if cfg.resume and load_deleted(d.root):  # marks left over from a session that didn't quit with q
-        apply_deletions(d.root, d.repo_id)
+    if cfg.resume and (load_deleted(d.root) or load_swap(d.root)):  # left over from a session without q
+        apply_pending(d.root, d.repo_id)
     if cfg.resume:
         dataset = LeRobotDataset.resume(
             d.repo_id, root=d.root, batch_encoding_size=d.video_encoding_batch_size, rgb_encoder=d.rgb_encoder,
@@ -552,11 +639,11 @@ def tui_record(cfg: RecordConfig) -> None:
         if cfg.display_data:
             shutdown_visualization(cfg.display_mode)
         print(f"{ui.saved} episode(s) saved this session, {dataset.num_episodes} in {d.root}")
-        if ui.deleted:
+        if ui.deleted or ui.swaps:
             try:
-                apply_deletions(d.root, d.repo_id)
+                apply_pending(d.root, d.repo_id)
             except Exception as e:  # noqa: BLE001 - marks stay, retried at the next start
-                print(f"deleting failed ({e!r}) - will retry at the next start")
+                print(f"deleting/swapping failed ({e!r}) - will retry at the next start")
 
 
 if __name__ == "__main__":

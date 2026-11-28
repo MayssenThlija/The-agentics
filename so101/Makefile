@@ -60,7 +60,7 @@ TELEOP   = --teleop.type=so101_leader --teleop.port=$(LEADER_PORT) --teleop.id=$
 .DEFAULT_GOAL := help
 .PHONY: help env dirs build build-cu126 build-cpu shell check hf-login find-port find-cameras \
         setup-follower setup-leader calibrate-follower calibrate-leader teleop record \
-        rec replay datasets train train-smoke policy-server rollout rollout-remote remote-ping \
+        rec replay datasets train train-smoke policy-server scripted-library scripted-server rollout rollout-remote remote-ping \
         usbip-list usbip-attach usbip-detach usbip-status udev-install save push
 
 help: ## list targets
@@ -156,6 +156,12 @@ rollout: dirs ## run MODEL locally on the follower (GPU on this machine)
 
 policy-server: dirs ## serve MODEL (ACT/SmolVLA/pi0.5, HF repo or path) on tcp/0.0.0.0:7447; config derived from the checkpoint
 	$(COMPOSE) run --rm policy-server python /workspace/scripts/serve_policy.py $(MODEL) $(ARGS)
+
+scripted-library: dirs ## classic controller: build the demo library from DATASETS (default /data/new30/so101_boxes)
+	$(COMPOSE) run --rm policy-server python /workspace/scripts/scripted/build_library.py $(or $(DATASETS),/data/new30/so101_boxes)
+
+scripted-server: dirs ## classic controller (detect box -> nearest demo -> verify) on tcp/0.0.0.0:7448 + dashboard on :8000
+	$(COMPOSE) run --rm policy-server python /workspace/scripts/serve_scripted.py
 
 rollout-remote: dirs ## drive the follower from a policy server at ENDPOINT (type /start)
 	$(RUN) lerobot-rollout --inference.type=remote --inference.endpoint=$(ENDPOINT) \

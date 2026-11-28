@@ -108,8 +108,9 @@ header{{padding:14px 16px;color:#aaa;line-height:1.5}} header b{{color:#eee}}
 #add{{display:flex;gap:8px;margin-top:8px}} #add input{{flex:1;font:15px system-ui;padding:8px;border-radius:6px;border:1px solid #444;background:#111;color:#eee}}
 #add button{{font:600 15px system-ui;border:0;border-radius:6px;padding:8px 12px;background:#2d6cdf;color:#fff;cursor:pointer}}
 .ep{{display:flex;align-items:center;gap:8px;color:#bbb;font-size:13px;padding:2px 0;font-variant-numeric:tabular-nums}}
-.ep.del span{{text-decoration:line-through;color:#777}} .ep .rm{{margin-left:auto;font:12px system-ui;border:0;border-radius:5px;padding:3px 8px;background:#333;color:#ddd;cursor:pointer}}
+.ep.del span{{text-decoration:line-through;color:#777}} .ep span{{margin-right:auto}} .ep .rm.on{{background:#d98a00;color:#000}} .ep .rm{{margin-left:4px;font:12px system-ui;border:0;border-radius:5px;padding:3px 8px;background:#333;color:#ddd;cursor:pointer}}
 .ep .rm:hover{{background:#a33}}
+.rm2{{font:600 13px system-ui;border:0;border-radius:6px;padding:6px 10px;background:#333;color:#ddd;cursor:pointer}} .rm2.on{{background:#d98a00;color:#000}}
 #st{{font:600 18px system-ui;font-variant-numeric:tabular-nums}} #st.rec{{color:#f55}} #info{{color:#aaa}} #msg{{color:#fc6}}
 code{{background:#262626;padding:1px 5px;border-radius:4px;color:#eee}}
 main{{display:flex;flex-wrap:wrap;gap:16px;padding:0 16px 16px}}
@@ -127,7 +128,8 @@ img{{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#00
 <form id="add" onsubmit="addTask(event)"><input id="newtask" placeholder="new target, e.g. grasp the red box" autocomplete="off">
 <button>Add</button></form></section>
 <section><h3 id="eph">Recorded episodes</h3><div id="eps"></div>
-<div style="color:#888;font-size:12px;margin-top:6px">Deleted episodes are removed from the dataset when you quit with <b>q</b>.</div></section></div>
+<div style="color:#888;font-size:12px;margin-top:6px"><b>⇄ swap</b> exchanges the two camera videos of that episode. Delete and swap are applied when you quit with <b>q</b>.
+For new recordings also restart <code>mac_cams.sh</code> with the numbers swapped.</div></section></div>
 <header>Each picture carries the <b>name it gets in the dataset</b>.
 With <code>mac_cams.sh</code> the 1st number becomes <b>wrist</b>, the 2nd <b>front</b>.
 Wrong way round? Stop <code>mac_cams.sh</code> and swap the numbers, e.g. <code>bash mac_cams.sh 2 0</code>.<br>
@@ -174,9 +176,11 @@ function show(s) {{
   if (document.getElementById('targets').innerHTML !== tg) document.getElementById('targets').innerHTML = tg;
   document.getElementById('eph').textContent = `Recorded episodes (${{s.total}})`;
   const ep = s.episodes.map(e => `<div class="ep${{e.deleted ? ' del' : ''}}"><span>#${{e.i}} · ${{esc(e.task)}} · ${{e.s}} s</span>` +
-    `<button class="rm" onclick="cmd('episode/delete/${{e.i}}')">${{e.deleted ? 'undo' : '🗑 delete'}}</button></div>`).join('')
+    `<button class="rm${{e.swapped ? ' on' : ''}}" onclick="cmd('episode/swap/${{e.i}}')">${{e.swapped ? '⇄ swap ✓' : '⇄ swap'}}</button>` +
+    `<button class="rm" style="margin-left:4px" onclick="cmd('episode/delete/${{e.i}}')">${{e.deleted ? 'undo' : '🗑 delete'}}</button></div>`).join('')
     || '<div class="ep">none yet</div>';
   if (document.getElementById('eps').innerHTML !== ep) document.getElementById('eps').innerHTML = ep;
+
   document.getElementById('info').textContent =
     `saved ${{s.saved}} · discarded ${{s.discarded}} · ${{s.hz}} Hz` + (s.glitches ? ` · ${{s.glitches}} bus glitches` : '');
   document.getElementById('msg').textContent = s.msg || '';

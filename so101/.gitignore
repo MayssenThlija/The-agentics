@@ -1,5 +1,5 @@
 .env
-data/*
+data/
 outputs/
 *.sif
 *.tar
@@ -8,6 +8,3 @@ __pycache__/
 .env.*
 !.env.example
 *.tar.zst
-cloud/.secrets
-cloud/.deadline
-!data/calibration/
