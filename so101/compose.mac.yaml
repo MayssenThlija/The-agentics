@@ -1,0 +1,26 @@
+# Docker Desktop on a Mac. The Makefile adds this override automatically on macOS.
+#
+# - No NVIDIA GPU, and Linux containers can't use the Apple GPU either -> CPU-only image
+#   (`make build` on the Mac builds so101-lerobot:0.7.0-cpu for the Mac's own architecture;
+#   an Intel Mac can also just load the amd64 image built on the PC).
+# - USB: the servo boards stay shared by longcable (USB/IP server on the Mac) and are attached
+#   into Docker Desktop's Linux VM by host/mac-usbip.sh, over the Mac's own loopback - no VPN
+#   round trip per servo read. A privileged container sees the VM's /dev/ttyACM*; attach
+#   BEFORE starting a container (every make target starts a fresh one).
+# - No /dev, udev or X11 mounts (they don't exist on the macOS side); bridge networking.
+services:
+  so101:
+    deploy: !reset {}
+    network_mode: !reset null
+    device_cgroup_rules: !reset []
+    privileged: true
+    volumes: !override
+      - ./:/workspace
+      - ${DATA_DIR:-./data}:/data
+  train:
+    deploy: !reset {}
+  policy-server:
+    deploy: !reset {}
+    network_mode: !reset null
+    ports:
+      - "7447:7447"

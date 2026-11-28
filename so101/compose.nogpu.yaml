@@ -1,0 +1,10 @@
+# For a robot computer without an NVIDIA GPU (e.g. a laptop next to the arm):
+#   docker compose -f compose.yaml -f compose.nogpu.yaml run --rm so101 ...
+# or set NOGPU=1 for the Makefile. Policies then run on CPU, or remotely via policy-server.
+services:
+  so101:
+    deploy: !reset {}
+  train:
+    deploy: !reset {}
+  policy-server:
+    deploy: !reset {}

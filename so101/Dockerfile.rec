@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+# Slim RECORDING-ONLY image for the machine the arms are plugged into (e.g. Docker Desktop on
+# the Mac). LeRobot v0.7.0 with feetech + dataset + hardware only; torch is the CPU build
+# (LeRobot imports it, but no CUDA/ML stack). Calibration of this kit is baked in.
+# Also the remote-inference CLIENT (zenoh): `rec rollout <model> "<task>"` lets a policy on the
+# GPU PC drive the follower.
+#
+#   docker build -f Dockerfile.rec -t so101-rec .
+#   docker run --rm -it --privileged --pid=host -v "$HOME/so101-data:/data" so101-rec orange 10
+
+FROM python:3.12-slim AS build
+COPY --from=ghcr.io/astral-sh/uv:0.11.30 /uv /usr/local/bin/
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never
+WORKDIR /opt/lerobot
+RUN git clone --depth 1 --branch v0.7.0 https://github.com/huggingface/lerobot.git src-repo
+# Export the locked versions for just the extras we need, drop the CUDA stack, install torch
+# from the CPU index -> same pinned versions as the full image, ~10x smaller.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    cd src-repo \
+    && uv export --locked --no-hashes --no-emit-project --format requirements-txt \
+         --extra feetech --extra dataset --extra hardware --extra pyzmq-dep --extra viz --extra remote \
+       | grep -vE '^(nvidia-|triton|cuda-|torch|torchvision|torchcodec)' > /tmp/req.txt \
+    && uv venv --python /usr/local/bin/python3.12 /opt/lerobot/.venv \
+    && uv pip install --python /opt/lerobot/.venv/bin/python --no-deps -r /tmp/req.txt \
+    && uv pip install --python /opt/lerobot/.venv/bin/python --torch-backend cpu \
+         "torch==2.15.*" "torchvision==0.29.*" \
+    && uv pip install --python /opt/lerobot/.venv/bin/python --no-deps . \
+    && /opt/lerobot/.venv/bin/python -c "import lerobot.scripts.lerobot_record, lerobot.scripts.lerobot_rollout, lerobot.remote_inference, zenoh, rustypot, av, cv2, zmq, rerun; print('imports ok')"
+
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends util-linux libuvc0 libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/lerobot/.venv /opt/lerobot/.venv
+ENV PATH=/opt/lerobot/.venv/bin:$PATH
+RUN rerun analytics disable >/dev/null 2>&1 || true
+COPY data/calibration /calib
+COPY scripts/rec-entrypoint.sh /usr/local/bin/rec
+COPY scripts/cam_stream.py /opt/so101/cam_stream.py
+COPY scripts/uvc_stream.py /opt/so101/uvc_stream.py
+COPY scripts/mjpeg_relay.py /opt/so101/mjpeg_relay.py
+COPY scripts/mac_cams.sh /opt/so101/mac_cams.sh
+COPY scripts/tui_record.py /opt/so101/tui_record.py
+COPY scripts/cam_preview.py /opt/so101/cam_preview.py
+COPY scripts/dashboard /opt/so101/dashboard
+ENV PATH=/opt/lerobot/.venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    HF_HOME=/data/.hf \
+    HF_LEROBOT_HOME=/data \
+    HF_LEROBOT_CALIBRATION=/calib \
+    FOLLOWER_SERIAL=5B91028598 \
+    LEADER_SERIAL=5B91030414 \
+    USBIP_SERVER=host.docker.internal
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/rec"]
+CMD ["--help"]
