@@ -91,7 +91,46 @@ If the arm reaches into the image, its black servos can be detected as a `black_
 | GET | `/image.jpg` | current annotated camera image |
 | POST | `/background` | capture a new background |
 
-## 6. Troubleshooting: cannot connect
+## 6. Commander: language command → perception → grasp policy → verification
+
+`commander.py` ties everything together (PERCEIVE → PLAN → ACT → VERIFY). It trains nothing: it is plain
+Python glue (standard library only) and runs in the LeRobot environment next to `perception_client.py`.
+
+```
+command> put the black box in the drop zone
+PLAN: black box
+   PERCEIVE: found black box at pixel [353, 374]
+   ACT: attempt 1/2                 <- runs the trained ACT policy via lerobot-record
+   VERIFY: FAILURE                  <- perception: not in the drop zone
+   ACT: attempt 2/2                 <- automatic retry
+   VERIFY: SUCCESS - black box in drop zone: 0 -> 1
+```
+
+**Setup**: edit `commander_config.json`:
+
+| Key | Set to |
+|---|---|
+| `perception_url` | `http://localhost:8000` (same PC) or `http://<perception laptop IP>:8000` |
+| `robot_port` | COM port of the follower arm |
+| `cameras` | same camera names / indices / resolution as when the dataset was recorded |
+| `policies.default.path` | folder of the trained policy, e.g. `outputs/train/act_pick/checkpoints/last/pretrained_model` |
+| `policies.<label>` (optional) | a dedicated policy per object, e.g. `"black_box": {"path": "...", "task": "..."}`. Used automatically when that object is commanded |
+
+**Run** (perception server must be running):
+
+```powershell
+python commander.py             # real robot (activate the LeRobot environment first)
+python commander.py --dry-run   # no robot: you move the object by hand, perception verifies
+```
+
+**Commands**: `put the black box in the drop zone`, `orange box then black box` (runs in order),
+`move everything`, `status`, `stats` (success rate per object from `trials.csv`), `background`, `quit`.
+
+⚠️ With a single generic grasp policy the arm cannot choose between objects. If several are on the table it may pick
+another one; perception will then report FAILURE for the commanded object. Record each demonstration so that the
+arm **ends in the parking position**, otherwise it blocks the perception camera during verification.
+
+## 7. Troubleshooting: cannot connect
 
 1. Open `http://10.172.216.173:8000/health` in a browser. If it does not load, it is a network problem
 2. Check that the firewall on the perception laptop was set to "Allow" (tick "Public networks" too)

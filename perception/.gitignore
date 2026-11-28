@@ -2,4 +2,5 @@ snapshots/
 bg_color.png
 bg_depth.png
 roi.json
+trials.csv
 __pycache__/
