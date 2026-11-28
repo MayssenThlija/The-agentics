@@ -62,7 +62,8 @@ def smooth(n):
 class ScriptedRunner:
     def __init__(self, lib):
         self.lib = lib
-        self.scene = vision.Scene(lib["bg"], lib["roi"], lib.get("ref"))
+        box_area = float(np.median([0.8 * d["bbox"][2] * d["bbox"][3] for d in lib["episodes"]]))
+        self.scene = vision.Scene(lib["bg"], lib["roi"], lib.get("ref"), box_area)
         self.coef = lib["pan_coef"]
         self.lo, self.hi = lib["lo"] - 3, lib["hi"] + 3
         img = lambda c: FeatureSpec(f"observation.images.{c}", (480, 640, 3), "uint8", "rgb", (), f"rgb-{c}-v1")
@@ -277,8 +278,8 @@ def http_server(runner, port):
                                    "drop_zone_found": runner.scene.zone is not None or True,
                                    "frame_age_s": round(age, 2) if frame is not None else None,
                                    "controller": runner.status()["phase"]})
-            if frame is None and u.path in ("/objects", "/check_drop", "/image.jpg"):
-                if u.path != "/image.jpg":
+            if frame is None and u.path in ("/objects", "/check_drop", "/image.jpg", "/raw.jpg"):
+                if u.path not in ("/image.jpg", "/raw.jpg"):
                     return self._json({"objects": [], "in_drop": False, "count": 0})
                 frame = runner.lib["bg"]
             if u.path == "/objects":
@@ -291,6 +292,9 @@ def http_server(runner, port):
                 objs = [o for o in self._objects(frame) if o["zone"] == "drop"
                         and (not q.get("label") or o["label"] == q["label"])]
                 return self._json({"in_drop": bool(objs), "count": len(objs), "objects": objs})
+            if u.path == "/raw.jpg":
+                return self._send(200, cv2.imencode(".jpg", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
+                                                    [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes(), "image/jpeg")
             if u.path == "/image.jpg":
                 st = runner.status()
                 marks = [(runner.pick_px, (0, 255, 0))] if runner.pick_px is not None else []

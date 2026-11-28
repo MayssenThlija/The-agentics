@@ -54,11 +54,12 @@ def find_zone(rgb, roi=None):
 
 
 class Scene:
-    def __init__(self, bg=None, roi=None, ref=None):
+    def __init__(self, bg=None, roi=None, ref=None, box_area=None):
         self.bg, self.roi = bg, roi
         self.ref = {k: np.asarray(v, np.float32) for k, v in (ref or {}).items()}   # colour -> [dL, da, db]
         self.zone = find_zone(bg) if bg is not None else None
         self.last_table = None
+        self.box_area = box_area                       # typical box blob area in px (from the demos)
         if bg is not None:
             self.bg_lab = cv2.GaussianBlur(lab(bg), (5, 5), 0)
             self.bg_table = self._table(self.bg_lab)
@@ -120,8 +121,15 @@ class Scene:
             ab = float(np.hypot(ref[1], ref[2]))
             dist = np.sqrt((rel[..., 1] - ref[1]) ** 2 + (rel[..., 2] - ref[2]) ** 2 + (0.3 * (rel[..., 0] - ref[0])) ** 2)
             b = self._blobs(((dist < 0.5 * ab) & changed).astype(np.uint8) * 255, min_area, 10)
-            if b:
-                add("orange_box", "orange", *b[0], colour_distance=round(float(np.median(dist[b[0][2]])), 1))
+            # compare the candidates with each other: the one whose MEASURED colour is closest to the box
+            # (not the biggest - an orange-yellow chips bag is bigger), with a box-like size
+            scored = [(float(np.median(dist[t[2]])), t) for t in b]
+            if self.box_area:
+                scored = [s for s in scored if 0.3 * self.box_area <= s[1][0] <= 3.0 * self.box_area] or scored
+            if scored:
+                score, best = min(scored, key=lambda s: s[0])
+                if score < 0.3 * ab:                   # else nothing on the table really is the box colour
+                    add("orange_box", "orange", *best, colour_distance=round(score, 1))
         # dark + neutral relative to the table (black box); the darkest compact blob wins
         chroma = np.hypot(rel[..., 1], rel[..., 2])
         dark = (rel[..., 0] < -0.45 * float(self.bg_table[0])) & (chroma < 15) & changed & ~used
