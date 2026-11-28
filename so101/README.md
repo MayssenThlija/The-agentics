@@ -7,6 +7,12 @@ Diffusion, SmolVLA, pi0/pi0.5) and the remote-inference policy server. The same 
 - **next to the robot**: USB servo boards, cameras, teleop, recording, local inference
 - **on a GPU box / H100 cluster**: training (multi-GPU via `torchrun`) and policy serving
 
+Two ways to make the arm do the task, both behind the same robot interface:
+
+- **Imitation learning** (ACT, SmolVLA, pi0.5 trained on our demonstrations): [IMITATION_LEARNING.md](IMITATION_LEARNING.md)
+- **Classic controller** (overhead camera finds the box -> nearest recorded demo -> grasp check -> verify):
+  [scripts/serve_scripted.py](scripts/serve_scripted.py), run with `make scripted-server` (dashboard on :8000)
+
 Everything you'd want to keep (HF cache, datasets, calibration, checkpoints) lives in
 `./data` on the host and is mounted at `/data`. Containers are throwaway.
 
